@@ -23,12 +23,8 @@
 
 ;;; Commentary:
 
-;; To enable, use something like this:
-
-;;   (eval-after-load 'flycheck
-;;     '(flycheck-indent-setup))
-
-;; Indent-lint frontend for flycheck
+;; Call `flycheck-indent-setup' to add indentation checks to Flycheck's
+;; Emacs Lisp checker chains.
 
 
 ;;; Code:
@@ -37,42 +33,54 @@
 (require 'flycheck)
 
 (defgroup flycheck-indent nil
-  "Asynchronous indentation checker"
+  "Asynchronous indentation checker."
   :prefix "flycheck-indent-"
   :group 'tools
-  :link '(url-link :tag "Github" "https://github.com/conao3/indent-lint.el"))
+  :link '(url-link :tag "GitHub" "https://github.com/conao3/indent-lint.el"))
 
-(defconst flycheck-indent-prepare-sexp
-  (flycheck-sexp-to-string
-   `(progn
-      (setq user-emacs-directory ,user-emacs-directory)
-      (package-initialize)
-      (require 'indent-lint))))
+(defun flycheck-indent--start (checker callback)
+  "Run CHECKER on the current buffer and report through CALLBACK."
+  (let ((source (current-buffer))
+        (tick (buffer-chars-modified-tick)))
+    (indent-lint--start
+     source nil
+     (lambda (code output)
+       (when (buffer-live-p source)
+         (with-current-buffer source
+           (cond
+            ((/= tick (buffer-chars-modified-tick))
+             (funcall callback 'finished nil))
+            ((> code 1)
+             (funcall callback 'errored output))
+            (t
+             (let (errors (start 0))
+               (while (string-match "^\\([0-9]+\\): warning: " output start)
+                 (setq start (match-end 0))
+                 (push (flycheck-error-new-at
+                        (string-to-number (match-string 1 output))
+                        nil 'warning "Indent mismatch"
+                        :checker checker :buffer source)
+                       errors))
+               (funcall callback 'finished (nreverse errors)))))))))))
 
-(flycheck-define-checker indent-elisp
-  "A indent checker for Elisp."
-  :command ("emacs"
-            (eval flycheck-emacs-args)
-            "-L" "."
-            "--eval" (eval flycheck-indent-prepare-sexp)
-            "-f" "indent-lint-batch"
-            (eval (buffer-name (current-buffer))))
-  :error-patterns
-  ((warning (file-name) ":" line ": warning: " (message)))
-  :modes emacs-lisp-mode)
+(defun flycheck-indent--interrupt (_checker job)
+  "Stop the indentation checker JOB."
+  (indent-lint--cancel job))
 
-(dolist (checker '(indent-elisp))
-  (setf (car (flycheck-checker-get checker 'command))
-        flycheck-this-emacs-executable))
+(flycheck-define-generic-checker 'indent-elisp
+  "Check the indentation of an Emacs Lisp buffer."
+  :start #'flycheck-indent--start
+  :interrupt #'flycheck-indent--interrupt
+  :modes '(emacs-lisp-mode))
 
 ;;;###autoload
 (defun flycheck-indent-setup ()
-  "Setup Flycheck Indent."
+  "Register the indentation checker and add it to Elisp checker chains."
   (interactive)
   (add-to-list 'flycheck-checkers 'indent-elisp 'append)
   (flycheck-add-next-checker 'emacs-lisp 'indent-elisp 'append)
   (flycheck-add-next-checker 'emacs-lisp-checkdoc 'indent-elisp 'append)
-  (with-eval-after-load 'flycheck-package
+  (when (require 'flycheck-package nil t)
     (flycheck-add-next-checker 'emacs-lisp-package 'indent-elisp 'append)))
 
 (provide 'flycheck-indent)

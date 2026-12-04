@@ -22,13 +22,13 @@ PACKAGE_NAME := indent-lint
 REPO_NAME    := indent-lint.el
 
 EMACS        ?= emacs
-ELS          := $(shell cask files)
+ELS          := indent-lint.el flycheck-indent.el
 
 GIT_HOOKS    := pre-commit
 
 ##################################################
 
-.PHONY: all git-hook help build test clean
+.PHONY: all git-hook help build lint test clean
 
 all: git-hook help
 
@@ -43,6 +43,7 @@ help:
 	$(info ========)
 	$(info   - make          # Install git-hook to your local .git folder)
 	$(info   - make build    # Compile Elisp files)
+	$(info   - make lint     # Run checkdoc and package-lint)
 	$(info   - make test     # Compile Elisp files and test $(PACKAGE_NAME))
 	$(info )
 	$(info Cleaning)
@@ -56,7 +57,8 @@ help:
 ##############################
 
 %.elc: %.el .cask
-	cask exec $(EMACS) -Q --batch -f batch-byte-compile $<
+	cask exec $(EMACS) -Q --batch -L . \
+		--eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile $<
 
 .cask: Cask
 	cask install
@@ -66,8 +68,15 @@ help:
 
 build: $(ELS:%.el=%.elc)
 
+flycheck-indent.elc: indent-lint.elc
+
+lint: .cask
+	cask exec $(EMACS) -Q --batch -L . -l package-lint -l checkdoc \
+		-l tests/lint.el $(ELS)
+
 test: build
-	cask exec buttercup -L .
+	cask exec $(EMACS) -Q --batch -L . -l buttercup \
+		-f buttercup-run-discover
 
 clean:
 	rm -rf $(ELS:%.el=%.elc) .cask

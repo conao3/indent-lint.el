@@ -25,7 +25,8 @@
 
 ;; Indent Lint checks a buffer against its major mode's indentation rules.
 ;; It indents a copy in a separate Emacs process, then displays the
-;; differences without editing the original buffer.
+;; differences without editing the original buffer.  For Emacs Lisp it
+;; reads literal indentation declarations in the snapshot.
 ;;
 ;; Run M-x indent-lint to check the current buffer.  Use indent-lint-batch
 ;; for command-line checks or enable flycheck-indent to report indentation
@@ -34,288 +35,383 @@
 
 ;;; Code:
 
-(require 'seq)
-(require 'async-await)
+(require 'cl-lib)
+(require 'diff-mode)
 (require 'promise)
+(require 'subr-x)
 
 (defgroup indent-lint nil
-  "Asynchronous indentation checker"
+  "Asynchronous indentation checker."
   :prefix "indent-lint-"
   :group 'tools
-  :link '(url-link :tag "Github" "https://github.com/conao3/indent-lint.el"))
+  :link '(url-link :tag "GitHub" "https://github.com/conao3/indent-lint.el"))
 
 (defcustom indent-lint-before-indent-fn #'ignore
-  "The function to eval before indent.
-Function will be called with 2 variables; `(,raw-buffer ,indent-buffer)."
+  "Function to call in the child Emacs before indenting.
+It receives the original snapshot buffer and its editable copy.
+Use a readable lambda or a function available in the child."
   :group 'indent-lint
   :type 'function)
 
 (defcustom indent-lint-popup t
-  "If non-nil, popup diff buffer."
+  "Whether to display the indentation diff buffer."
   :group 'indent-lint
   :type 'boolean)
 
 (defcustom indent-lint-verbose t
-  "If non-nil, output diff verbose."
+  "Whether to include changed lines in indentation reports."
   :group 'indent-lint
   :type 'boolean)
 
 (defcustom indent-lint-debug nil
-  "If non-nil, show debug information."
-  :group 'indent-lint-batch
-  :type 'number)
+  "Whether to report buffer-local variables the child cannot read."
+  :group 'indent-lint
+  :type 'boolean)
 
 (defcustom indent-lint-batch-timeout 10
-  "Timeout for `indent-lint-batch' in sec."
+  "Maximum seconds per file in `indent-lint-batch'."
   :group 'indent-lint
   :type 'number)
 
-
-;;; hooks
+(defconst indent-lint--library (expand-file-name load-file-name)
+  "File to load in the child Emacs.")
 
-(defun indent-lint--before-indent-emacs-lisp-mode ()
-  "Evaluate the buffer to load indentation definitions before indenting.
-Continue with the available indentation rules if evaluation fails."
-  (condition-case err
-      (eval-buffer)
-    (error
-     (message "Indent Lint could not evaluate the Lisp buffer: %s"
-              (error-message-string err)))))
+(defvar-local indent-lint--latest-request nil
+  "Identity of the latest standalone check for this buffer.")
 
-
-;;; functions
+(defun indent-lint--read-data (file)
+  "Read one Lisp object from the UTF-8 FILE."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix)
+          (read-circle t))
+      (insert-file-contents file)
+      (read (current-buffer)))))
 
-(defun indent-lint--output-debug-info (state err)
-  "Output debug info form ERR with STATE."
-  (let ((file (locate-user-emacs-file "flycheck-indent.debug")))
+(defun indent-lint--write-data (file data)
+  "Write Lisp DATA in readable form to the UTF-8 FILE."
+  (let ((coding-system-for-write 'utf-8-unix)
+        (print-length nil)
+        (print-level nil)
+        (print-circle t)
+        (print-quoted t))
     (with-temp-file file
-      (erase-buffer)
-      (insert (format "Error at %s\n" (format-time-string "%Y-%m-%d %H:%M")))
-      (insert (format "Error (%s): %s\n" (pp-to-string state) (pp-to-string err)))
-      (insert "\n")
-      (insert (with-output-to-string
-                (backtrace))))
-    (message "Indent-lint exit with errors. See %s" file)))
+      (prin1 data (current-buffer)))))
 
-(defun indent-lint--buffer-local-variable (buf)
-  "Return buffer-local variable alist in BUF."
-  (let ((local (mapcan
-                (lambda (elm)
-                  (let* ((key (car elm))
-                         (value (cdr elm))
-                         (keyname (symbol-name key)))
-                    (condition-case err
-                        (let ((print-level nil)
-                              (print-length nil)
-                              (print-quoted t)
-                              (print-circle t)
-                              (print-escape-nonascii t))
-                          (read (prin1-to-string value))
-                          (if (and
-                               (or
-                                ;; after-save-hook etc
-                                (string-match "hook" keyname)
-                                ;; before-change-functions etc
-                                (string-match "functions?" keyname))
-                               ;; not indent-region-function etc
-                               (not (string-match "indent" keyname)))
-                              (prog1 nil
-                                (when indent-lint-debug
-                                  (warn "Filter variable: %s, %s"
-                                        key (prin1-to-string value))))
-                            (list (cons key value))))
-                      (error
-                       (prog1 nil
-                         (when indent-lint-debug
-                           (warn "Could not read: %s, %s" key err)))))))
-                (with-current-buffer buf (buffer-local-variables)))))
-    (when indent-lint-debug
-      (warn "Import variables: %s" (prin1-to-string local)))
-    local))
+(defun indent-lint--buffer-settings ()
+  "Return readable indentation settings from the current buffer."
+  (let ((settings (list (cons 'indent-tabs-mode indent-tabs-mode)
+                        (cons 'tab-width tab-width)))
+        (print-length nil)
+        (print-level nil)
+        (print-circle t)
+        (print-quoted t)
+        (read-circle t))
+    (dolist (entry (buffer-local-variables))
+      (when (and (consp entry)
+                 (not (assq (car entry) settings))
+                 (not (memq (car entry)
+                            '(buffer-file-name buffer-file-truename buffer-undo-list
+                              buffer-read-only enable-multibyte-characters
+                              default-directory major-mode)))
+                 (let ((name (symbol-name (car entry))))
+                   (or (string-match-p "indent" name)
+                       (not (string-match-p "hook\\|function" name)))))
+        (condition-case err
+            (progn
+              (read (prin1-to-string (cdr entry)))
+              (push entry settings))
+          (error
+           (when indent-lint-debug
+             (message "Indent Lint skipped %S: %s"
+                      (car entry) (error-message-string err)))))))
+    settings))
 
-(defun indent-lint--promise-indent (buf src-file dest-file)
-  "Return promise to save BUF to SRC-FILE and save DEST-FILE indented."
-  (with-current-buffer buf
-    (let ((mode major-mode)
-          (contents (buffer-string)))
-      (with-temp-file src-file
-        (insert contents))
-      (promise-then
-       (promise:async-start
-        `(lambda ()
-           (progn
-             (setq user-emacs-directory ,user-emacs-directory)
-             (setq package-user-dir ,package-user-dir)
-             (package-initialize)
-             (with-temp-file ,dest-file
-               (insert-file-contents ,src-file)
-               (funcall #',mode)
-               (dolist (cell ',(indent-lint--buffer-local-variable buf))
-                 (condition-case _err
-                     (set (car cell) (cdr cell))
-                   (setting-constant nil)))
-               ,(when-let (fn (symbol-function
-                               (intern (format "indent-lint--before-indent-%s" mode))))
-                  `(funcall #',fn))
-               (indent-region (point-min) (point-max))))))
-       (lambda (res)
-         (promise-resolve res))
-       (lambda (reason)
-         (promise-reject `(fail-indent ,reason)))))))
+(defun indent-lint--local-lisp-indents ()
+  "Apply literal indentation declarations in the current Lisp buffer."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((read-circle nil))
+      (condition-case nil
+          (while t
+            (pcase (read (current-buffer))
+              (`(,(or 'defun 'defmacro 'cl-defun 'cl-defmacro) ,name ,_ . ,body)
+               (dolist (form (if (stringp (car body)) (cdr body) body))
+                 (pcase form
+                   (`(declare . ,properties)
+                    (let ((indent (cadr (assq 'indent properties))))
+                      (when (and (symbolp name)
+                                 (or (eq indent 'defun)
+                                     (natnump indent)))
+                        (put name 'lisp-indent-function indent)))))))))
+        ((end-of-file invalid-read-syntax) nil)))))
 
-(defun indent-lint--promise-diff (buf src-file dest-file)
-  "Return promise to diff SRC-FILE and DEST-FILE named BUF."
-  (let ((exitcode (lambda (str)
-                    (when (stringp str)
-                      (let ((reg "exited abnormally with code \\([[:digit:]]*\\)\n"))
-                        (if (string-match reg str)
-                            (string-to-number (match-string 1 str))
-                          nil))))))
-    (promise-then
-     (promise:make-process
-      `("diff"
-        "--old-line-format"
-        ,(if indent-lint-verbose
-             (format "%s:%%dn: warning: Indent mismatch\n-%%L" (shell-quote-argument (buffer-name buf)))
-           (format "%s:%%dn: warning: Indent mismatch\n" (shell-quote-argument (buffer-name buf))))
-        "--new-line-format" ,(if indent-lint-verbose "+%L" "")
-        "--unchanged-line-format" ""
-        ,(shell-quote-argument src-file)
-        ,(shell-quote-argument dest-file)))
-     (lambda (res)
-       (seq-let (stdin stdout) res
-         (let ((code 0)
-               (output (concat stdin stdout)))
-           (promise-resolve `(,code ,output)))))
-     (lambda (res)
-       (seq-let (msg stdin stdout) res
-         (let ((code (funcall exitcode msg))
-               (output (concat stdin stdout)))
-           (cond
-            ((eq code 1)
-             (promise-resolve `(,code ,output)))
-            ((eq code 2)
-             (promise-reject `(fail-diff ,code ,output)))
-            (t
-             (promise-reject `(fail-diff-unknown ,code ,output))))))))))
+(defun indent-lint--child ()
+  "Indent a saved buffer snapshot and write the result for the parent."
+  (let* ((source (expand-file-name "source"))
+         (destination (expand-file-name "indented"))
+         (result (expand-file-name "result"))
+         (coding-system-for-write 'utf-8-unix))
+    (indent-lint--write-data
+     result
+     (condition-case err
+         (pcase-let ((`(,contents ,mode ,library ,file ,directory
+                                  ,settings ,before-indent)
+                      (indent-lint--read-data "request")))
+           (unless (fboundp mode)
+             (unless library
+               (error "Cannot locate the library defining %S" mode))
+             (load library nil t))
+           (with-temp-buffer
+             (let ((raw (current-buffer)))
+               (insert contents)
+               (write-region nil nil source nil 'silent)
+               (with-temp-buffer
+                 (when directory
+                   (setq default-directory directory))
+                 (setq buffer-file-name file)
+                 (funcall mode)
+                 (dolist (entry settings)
+                   (condition-case nil
+                       (set (make-local-variable (car entry)) (cdr entry))
+                     (setting-constant nil)))
+                 (insert contents)
+                 (when (derived-mode-p 'emacs-lisp-mode)
+                   (indent-lint--local-lisp-indents))
+                 (funcall before-indent raw (current-buffer))
+                 (indent-region (point-min) (point-max))
+                 (write-region nil nil destination nil 'silent))))
+           nil)
+       (error (list 3 (error-message-string err)))))))
 
-
-;;; main
+(cl-defstruct (indent-lint--job (:constructor indent-lint--make-job))
+  directory log process callback)
+
+(defun indent-lint--finish (job &optional result)
+  "Release JOB's resources and report RESULT when present."
+  (when-let* ((process (indent-lint--job-process job)))
+    (set-process-buffer process nil)
+    (setf (indent-lint--job-process job) nil))
+  (condition-case err
+      (delete-directory (indent-lint--job-directory job) t)
+    (file-error (message "Indent Lint could not clean up: %s"
+                         (error-message-string err))))
+  (kill-buffer (indent-lint--job-log job))
+  (when result
+    (apply (indent-lint--job-callback job) result)))
+
+(defun indent-lint--cancel (job)
+  "Stop JOB and remove its files without delivering a result."
+  (when-let* ((process (and job (indent-lint--job-process job))))
+    (set-process-sentinel process #'ignore)
+    (delete-process process)
+    (indent-lint--finish job)))
+
+(defun indent-lint--start-diff (job diff verbose)
+  "Compare JOB's files with DIFF, including changed lines if VERBOSE."
+  (let ((default-directory (indent-lint--job-directory job))
+        (log (indent-lint--job-log job)))
+    (with-current-buffer log
+      (erase-buffer))
+    (condition-case err
+        (progn
+          (unless diff
+            (error "Cannot find diff"))
+          (setf (indent-lint--job-process job)
+                (make-process
+                 :name "indent-lint-diff" :buffer log :noquery t
+                 :command (list diff
+                                "--old-line-format"
+                                (concat "%dn: warning: Indent mismatch\n"
+                                        (when verbose "-%L"))
+                                "--new-line-format" (if verbose "+%L" "")
+                                "--unchanged-line-format" "" "--text" "--"
+                                "source" "indented")
+                 :coding 'utf-8-unix :connection-type 'pipe
+                 :sentinel
+                 (lambda (process _event)
+                   (when (memq (process-status process) '(exit signal))
+                     (let ((code (process-exit-status process)))
+                       (indent-lint--finish
+                        job
+                        (list (if (and (eq (process-status process) 'exit)
+                                       (memq code '(0 1)))
+                                  code
+                                2)
+                              (with-current-buffer log (buffer-string))))))))))
+      (error
+       (indent-lint--finish job (list 2 (error-message-string err)))))))
+
+(defun indent-lint--worker-finished (job process diff verbose)
+  "Run DIFF for JOB if the indentation PROCESS exits successfully.
+Include changed lines if VERBOSE."
+  (let ((failure
+         (condition-case err
+             (if (and (eq (process-status process) 'exit)
+                      (zerop (process-exit-status process)))
+                 (indent-lint--read-data
+                  (expand-file-name "result" (indent-lint--job-directory job)))
+               (list 3 (with-current-buffer (indent-lint--job-log job)
+                         (buffer-string))))
+           (error (list 3 (error-message-string err))))))
+    (if failure
+        (indent-lint--finish job failure)
+      (indent-lint--start-diff job diff verbose))))
+
+(defun indent-lint--start (buffer verbose callback)
+  "Start checking BUFFER and return a job.
+Include changed lines if VERBOSE, and call CALLBACK with status and text."
+  (let* ((directory (file-name-as-directory
+                     (make-temp-file "emacs-indent-lint-" t)))
+         (job (indent-lint--make-job
+               :directory directory
+               :log (generate-new-buffer " *indent-lint-worker*")
+               :callback callback)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (let* ((mode-function (symbol-function major-mode))
+                 (library (if (autoloadp mode-function)
+                              (nth 1 mode-function)
+                            (symbol-file major-mode 'defun)))
+                 (paths (delq nil
+                              (mapcar (lambda (path)
+                                        (let ((dir (expand-file-name
+                                                    (or path default-directory))))
+                                          (unless (file-remote-p dir) dir)))
+                                      load-path)))
+                 (source-directory (unless (file-remote-p default-directory)
+                                     default-directory))
+                 (diff (executable-find "diff"))
+                 (default-directory directory)
+                 (process-environment (copy-sequence process-environment))
+                 (executable (expand-file-name invocation-name
+                                               invocation-directory)))
+            (save-restriction
+              (widen)
+              (indent-lint--write-data
+               "request"
+               (list (buffer-substring-no-properties (point-min) (point-max))
+                     major-mode library
+                     (and buffer-file-name
+                          (not (file-remote-p buffer-file-name))
+                          buffer-file-name)
+                     source-directory
+                     (indent-lint--buffer-settings)
+                     indent-lint-before-indent-fn)))
+            (setenv "EMACSLOADPATH" (mapconcat #'identity (append paths '(""))
+                                               path-separator))
+            (setf (indent-lint--job-process job)
+                  (make-process
+                   :name "indent-lint" :buffer (indent-lint--job-log job) :noquery t
+                   :command (list executable "--batch" "-Q" "--no-site-file"
+                                  "-l" indent-lint--library
+                                  "-f" "indent-lint--child")
+                   :coding 'utf-8-unix :connection-type 'pipe
+                   :sentinel (lambda (process _event)
+                               (when (memq (process-status process) '(exit signal))
+                                 (indent-lint--worker-finished job process diff verbose)))))
+            job))
+      (unless (indent-lint--job-process job)
+        (indent-lint--finish job)))))
+
+(defun indent-lint--label-output (name output)
+  "Prefix each diagnostic in OUTPUT with the buffer or file NAME."
+  (replace-regexp-in-string "^[0-9]+: warning: "
+                            (lambda (line) (concat name ":" line))
+                            output t t))
 
 ;;;###autoload
-(async-defun indent-lint (&optional buf)
-  "Indent BUF in clean Emacs and lint async."
+(defun indent-lint (&optional buf)
+  "Check BUF asynchronously in a clean Emacs and display its diff.
+Return a promise for (STATUS OUTPUT-BUFFER).  BUF defaults to the
+current buffer."
   (interactive)
-  (let ((buf* (get-buffer (or buf (current-buffer))))
-        (output-buf (generate-new-buffer "*indent-lint*"))
-        (src-file   (make-temp-file "emacs-indent-lint"))
-        (dest-file  (make-temp-file "emacs-indent-lint")))
-    (condition-case err
-        (let* ((_res (await (indent-lint--promise-indent buf* src-file dest-file)))
-               (res  (await (indent-lint--promise-diff buf* src-file dest-file))))
-          (dolist (file (list src-file dest-file))
-            (condition-case err
-                (delete-file file)
-              (file-missing nil)
-              (file-error
-               (warn "Indent Lint could not delete %s: %s" file (error-message-string err)))))
-          (with-current-buffer output-buf
-            (seq-let (code output) res
-              (insert output)
-              (insert
-               (format "\nDiff finished%s.  %s\n"
-                       (cond ((equal 0 code) " (no differences)")
-                             ((equal 1 code) " (has differences)")
-                             ((equal 2 code) " (diff error)")
-                             (t (format "(unknown exit code: %d)" code)))
-                       (current-time-string)))
-              (special-mode)
-              (diff-mode)
-              (when indent-lint-popup
-                (display-buffer output-buf))
-              `(,code ,output-buf))))
-      (error
-       (pcase err
-         (`(error (fail-indent ,reason))
-          (warn "Fail indent in clean Emacs
-  buffer: %s\n  major-mode: %s\n  src-file: %s\n  dest-file: %s\n  reason: %s"
-                (prin1-to-string buf*)
-                (with-current-buffer buf* major-mode)
-                src-file dest-file
-                (prin1-to-string reason))
-          `(3 nil))
-
-         (`(error (fail-diff ,code ,output))
-          (warn "Fail diff.
-  buffer: %s\n  src-file: %s\n  dest-file: %s\n  reason: %s"
-                (prin1-to-string buf*)
-                src-file dest-file output)
-          `(,code ,(with-current-buffer output-buf
-                     (insert output)
-                     output-buf)))
-
-         (`(error (fail-diff-unknown ,code ,output))
-          (warn "Fail diff unknown.
-  buffer: %s\n  src-file: %s\n  dest-file: %s\n  reason: %s"
-                (prin1-to-string buf*)
-                src-file dest-file output)
-          `(,code ,(with-current-buffer output-buf
-                     (insert output)
-                     output-buf))))))))
+  (let* ((source (get-buffer (or buf (current-buffer))))
+         (name (buffer-name source))
+         (tick (buffer-chars-modified-tick source))
+         (request (list tick))
+         (popup indent-lint-popup))
+    (with-current-buffer source
+      (setq indent-lint--latest-request request))
+    (promise-new
+     (lambda (resolve _reject)
+       (condition-case err
+           (indent-lint--start
+            source indent-lint-verbose
+            (lambda (code output)
+              (let ((result
+                     (cond
+                      ((= code 3)
+                       (message "Indent Lint could not indent %s: %s" name output)
+                       nil)
+                      (t
+                       (with-current-buffer (generate-new-buffer "*indent-lint*")
+                         (if (= code 2)
+                             (insert output)
+                           (insert (indent-lint--label-output name output)
+                                   (format "\nDiff finished (%s).  %s\n"
+                                           (if (= code 0) "no differences"
+                                             "has differences")
+                                           (current-time-string)))
+                           (diff-mode)
+                           (setq buffer-read-only t)
+                           (goto-char (point-min)))
+                         (current-buffer))))))
+                (when (and result popup (< code 2)
+                           (buffer-live-p source)
+                           (with-current-buffer source
+                             (and (eq indent-lint--latest-request request)
+                                  (= tick (buffer-chars-modified-tick)))))
+                  (display-buffer result))
+                (funcall resolve (list code result)))))
+         (error
+          (message "Indent Lint could not start: %s" (error-message-string err))
+          (funcall resolve '(3 nil))))))))
 
 ;;;###autoload
 (defun indent-lint-file (filepath)
-  "Return promise to run `indent-lint' for FILEPATH."
+  "Return a promise to check the file at FILEPATH."
   (if (not (file-readable-p filepath))
-      (promise-reject `(fail-file-readable ,filepath))
-    (let ((buf (find-file-noselect filepath)))
-      (indent-lint buf))))
+      (promise-reject (list 'fail-file-readable filepath))
+    (indent-lint (find-file-noselect filepath))))
 
+(defun indent-lint--batch-check (file)
+  "Check FILE, print diagnostics and return an exit status."
+  (condition-case err
+      (progn
+        (unless (and (file-readable-p file) (not (file-directory-p file)))
+          (error "File is not readable"))
+        (let* (result
+               (job
+                (indent-lint--start
+                 (find-file-noselect file 'nowarn) nil
+                 (lambda (code output) (setq result (list code output))))))
+          (unwind-protect
+              (with-timeout (indent-lint-batch-timeout
+                             (message "Indent Lint timed out checking %s" file)
+                             100)
+                (while (not result)
+                  (accept-process-output nil 0.05))
+                (pcase-let ((`(,code ,output) result))
+                  (if (< code 2)
+                      (princ (indent-lint--label-output file output))
+                    (message "Indent Lint could not check %s: %s" file output))
+                  code))
+            (indent-lint--cancel job))))
+    (error
+     (message "Indent Lint could not check %s: %s" file (error-message-string err))
+     3)))
+
+;;;###autoload
 (defun indent-lint-batch ()
-  "Run `indent-lint--sync' and output diff to standard output.
-Use this only with --batch, it won't work interactively.
-
-Status code:
-  0 - No indentation errors and no output
-  1 - Found indentation errors and diff output
-  2 - Diff program exit with errors
-  3 - Error when create indent file in clean Emacs
-  100 - Timeout while invoke indent-lint
-
-Usage:
-  - Import code from file and guess `major-mode' from file extension.
-      cask {EMACS} -Q --batch -l indent-lint.el -f indent-lint-batch sample.el
-
-  - Lint multi file is supported.
-      cask {EMACS} -Q --batch -l indent-lint.el -f indent-lint-batch sample1.el sample2.el"
+  "Check files in `command-line-args-left' and exit Emacs.
+Exit with 0 for clean files, 1 for mismatches, 2 for a diff error,
+3 for an indentation error, or 100 for a timeout."
   (unless noninteractive
-    (error "`indent-lint-batch' can be used only with --batch"))
-  (require 'package)
-  (let ((indent-lint-verbose nil)
-        (indent-lint-popup nil)
-        (exitcode 0))
-    (dolist (filepath command-line-args-left)
-      (let* ((buf (find-file-noselect filepath 'nowarn))
-             (res (promise-_value (promise-wait indent-lint-batch-timeout
-                                    (indent-lint buf)))))
-        (seq-let (state value) res
-          (cond
-           ((eq :fullfilled state)
-            (seq-let (code buf) value
-              (princ (with-current-buffer buf
-                       (let ((inhibit-read-only t))
-                         (goto-char (point-max))
-                         (delete-region (line-beginning-position -1) (point))
-                         (buffer-string))))
-              (unless (= code 0)
-                (setq exitcode code))))
-           ((eq :rejected state)
-            (indent-lint--output-debug-info :rejected value)
-            (setq exitcode (car value)))
-           ((eq :timeouted state)
-            (indent-lint--output-debug-info :timeouted value)
-            (setq exitcode 100))))))
-    (kill-emacs exitcode)))
+    (user-error "Use indent-lint-batch only with --batch"))
+  (let ((status 0))
+    (dolist (file command-line-args-left)
+      (setq status (max status (indent-lint--batch-check file))))
+    (kill-emacs status)))
 
 (provide 'indent-lint)
 
