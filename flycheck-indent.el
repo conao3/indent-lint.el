@@ -53,15 +53,15 @@
             ((> code 1)
              (funcall callback 'errored output))
             (t
-             (let (errors (start 0))
-               (while (string-match "^\\([0-9]+\\): warning: " output start)
-                 (setq start (match-end 0))
-                 (push (flycheck-error-new-at
-                        (string-to-number (match-string 1 output))
-                        nil 'warning "Indent mismatch"
-                        :checker checker :buffer source)
-                       errors))
-               (funcall callback 'finished (nreverse errors)))))))))))
+             (funcall callback 'finished
+                      (mapcar (lambda (diagnostic)
+                                (flycheck-error-new-at
+                                 (plist-get diagnostic :line)
+                                 nil
+                                 (plist-get diagnostic :severity)
+                                 (plist-get diagnostic :message)
+                                 :checker checker :buffer source))
+                              (indent-lint--diagnostics output)))))))))))
 
 (defun flycheck-indent--interrupt (_checker job)
   "Stop the indentation checker JOB."

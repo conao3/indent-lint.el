@@ -14,7 +14,7 @@ Asynchronous indentation linter for Emacs with Flycheck integration.
 
 * Overview
 
-indent-lint.el checks your buffer's indentation against Emacs's built-in indentation rules by running the comparison in a clean, isolated Emacs subprocess. This approach ensures accurate results without interference from your current configuration state.
+indent-lint.el compares a snapshot of your buffer with an indented copy made in a separate Emacs subprocess. It uses the buffer's major mode and readable buffer-local indentation settings, including tab width. It checks unsaved edits and the whole buffer even when it is narrowed, without changing the original.
 
 The package includes =flycheck-indent=, a Flycheck checker that provides real-time indentation feedback as you write code.
 
@@ -42,7 +42,7 @@ Or with =use-package=:
 
 ** Interactive Use
 
-Run =M-x indent-lint= to check the current buffer. After a moment, a diff buffer will appear showing any lines with incorrect indentation.
+Run =M-x indent-lint= to check the current buffer. A report shows the lines Emacs would indent differently. For Emacs Lisp, the checker reads literal =(declare (indent N))= and =(declare (indent defun))= forms in definitions, including definitions inside =progn=, =eval-and-compile=, and =eval-when-compile=. It does not evaluate the definitions.
 
 [[file:images/indent-lint.png]]
 
@@ -54,7 +54,15 @@ The screenshot shows sample code in the =modus-operandi= theme.
   (indent-lint BUFFER)
 #+end_src
 
-=BUFFER= accepts either a buffer name (string) or buffer object.
+=BUFFER= accepts either a buffer name (string) or a buffer object and defaults to the current buffer.
+
+Call =(indent-lint-diagnostics BUFFER)= when you want structured results without a report buffer. It returns a promise that resolves to a plist:
+
+#+begin_src emacs-lisp
+  (:status 1 :diagnostics ((:line 2 :severity warning :message "Indent mismatch")))
+#+end_src
+
+The line numbers are one-based and refer to the snapshot, not to any edits made while the checker ran. A clean check returns status 0 and no diagnostics. A diff or indentation failure returns status 2 or 3 and an =:error= string.
 
 ** Flycheck Integration
 
@@ -76,10 +84,20 @@ This chains the indent checker after the standard Emacs Lisp checkers.
 For CI pipelines or pre-commit hooks:
 
 #+begin_src shell
-  emacs -Q --batch -l indent-lint.el -f indent-lint-batch file1.el file2.el
+  emacs -Q --batch -l package -f package-initialize \
+    -l ./indent-lint.el -f indent-lint-batch file1.el file2.el
 #+end_src
 
-Exit codes:
+Use a leading =--json= for one JSON object per file, in argument order:
+
+#+begin_src shell
+  emacs -Q --batch -l package -f package-initialize \
+    -l ./indent-lint.el -f indent-lint-batch --json -- file1.el file2.el
+#+end_src
+
+Each object contains =file=, =status= and a =diagnostics= array. A diagnostic contains =line=, =severity= and =message=. Files that cannot be checked include an =error= string. Without =--json=, the default output remains =file:line: warning: Indent mismatch=. Use =--= before a filename that would otherwise be interpreted as an option.
+
+The process reports the highest per-file exit code:
 - 0: No indentation errors
 - 1: Indentation errors found
 - 2: Diff program error
@@ -90,7 +108,7 @@ Exit codes:
 
 | Variable                      | Description                                      | Default   |
 |-------------------------------+--------------------------------------------------+-----------|
-| =indent-lint-before-indent-fn=  | Function to run before indenting (receives buffers) | =#'ignore=  |
+| =indent-lint-before-indent-fn=  | Function to run in the subprocess before indenting | =#'ignore=  |
 | =indent-lint-verbose=           | Show full diff output                            | =t=         |
 | =indent-lint-popup=             | Automatically display diff buffer                | =t=         |
 | =indent-lint-batch-timeout=     | Timeout for batch operations (seconds)           | =10=        |
@@ -98,8 +116,7 @@ Exit codes:
 * Requirements
 
 - Emacs 27.1 or later
-- [[https://github.com/chuntaro/emacs-async-await][async-await]]
-- [[https://github.com/jwiegley/emacs-async][async]]
+- GNU =diff= on your executable path
 - [[https://github.com/chuntaro/emacs-promise][promise]]
 - [[https://www.flycheck.org/][flycheck]] (for flycheck-indent)
 
@@ -111,7 +128,7 @@ To run the test suite locally:
 
 #+begin_src shell
   # Install Cask (https://github.com/cask/cask)
-  make test
+  make lint test
 #+end_src
 
 * License

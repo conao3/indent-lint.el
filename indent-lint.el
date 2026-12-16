@@ -5,7 +5,7 @@
 ;; Author: Naoya Yamashita <conao3@gmail.com>
 ;; Version: 1.1.4
 ;; Keywords: tools
-;; Package-Requires: ((emacs "27.1") (async-await "1.1") (async "1.9.7") (promise "1.1"))
+;; Package-Requires: ((emacs "27.1") (promise "1.1"))
 ;; URL: https://github.com/conao3/indent-lint.el
 
 ;; This program is free software: you can redistribute it and/or modify
@@ -37,6 +37,7 @@
 
 (require 'cl-lib)
 (require 'diff-mode)
+(require 'json)
 (require 'promise)
 (require 'subr-x)
 
@@ -76,6 +77,9 @@ Use a readable lambda or a function available in the child."
 (defconst indent-lint--library (expand-file-name load-file-name)
   "File to load in the child Emacs.")
 
+(defconst indent-lint--mismatch "Indent mismatch"
+  "Message used for each indentation mismatch.")
+
 (defvar-local indent-lint--latest-request nil
   "Identity of the latest standalone check for this buffer.")
 
@@ -110,7 +114,8 @@ Use a readable lambda or a function available in the child."
       (when (and (consp entry)
                  (not (assq (car entry) settings))
                  (not (memq (car entry)
-                            '(buffer-file-name buffer-file-truename buffer-undo-list
+                            '(buffer-file-name
+                              buffer-file-truename buffer-undo-list
                               buffer-read-only enable-multibyte-characters
                               default-directory major-mode)))
                  (let ((name (symbol-name (car entry))))
@@ -126,6 +131,23 @@ Use a readable lambda or a function available in the child."
                       (car entry) (error-message-string err)))))))
     settings))
 
+(defun indent-lint--read-lisp-indent (form)
+  "Apply a literal indentation declaration from FORM, without evaluating it."
+  (pcase form
+    (`(,(or 'progn 'eval-and-compile 'eval-when-compile) . ,body)
+     (when (proper-list-p body)
+       (mapc #'indent-lint--read-lisp-indent body)))
+    (`(,(or 'defun 'defmacro 'cl-defun 'cl-defmacro) ,name ,_ . ,body)
+     (when (and (symbolp name) (proper-list-p body))
+       (dolist (expression body)
+         (pcase expression
+           (`(declare . ,properties)
+            (when (proper-list-p properties)
+              (pcase (assq 'indent properties)
+                (`(indent ,indent)
+                 (when (or (eq indent 'defun) (natnump indent))
+                   (put name 'lisp-indent-function indent))))))))))))
+
 (defun indent-lint--local-lisp-indents ()
   "Apply literal indentation declarations in the current Lisp buffer."
   (save-excursion
@@ -133,16 +155,7 @@ Use a readable lambda or a function available in the child."
     (let ((read-circle nil))
       (condition-case nil
           (while t
-            (pcase (read (current-buffer))
-              (`(,(or 'defun 'defmacro 'cl-defun 'cl-defmacro) ,name ,_ . ,body)
-               (dolist (form (if (stringp (car body)) (cdr body) body))
-                 (pcase form
-                   (`(declare . ,properties)
-                    (let ((indent (cadr (assq 'indent properties))))
-                      (when (and (symbolp name)
-                                 (or (eq indent 'defun)
-                                     (natnump indent)))
-                        (put name 'lisp-indent-function indent)))))))))
+            (indent-lint--read-lisp-indent (read (current-buffer))))
         ((end-of-file invalid-read-syntax) nil)))))
 
 (defun indent-lint--child ()
@@ -221,8 +234,8 @@ Use a readable lambda or a function available in the child."
                  :name "indent-lint-diff" :buffer log :noquery t
                  :command (list diff
                                 "--old-line-format"
-                                (concat "%dn: warning: Indent mismatch\n"
-                                        (when verbose "-%L"))
+                                (concat "%dn: warning: " indent-lint--mismatch
+                                        "\n" (when verbose "-%L"))
                                 "--new-line-format" (if verbose "+%L" "")
                                 "--unchanged-line-format" "" "--text" "--"
                                 "source" "indented")
@@ -313,6 +326,19 @@ Include changed lines if VERBOSE, and call CALLBACK with status and text."
       (unless (indent-lint--job-process job)
         (indent-lint--finish job)))))
 
+(defun indent-lint--diagnostics (output)
+  "Return diagnostic plists from a successful, non-verbose check OUTPUT."
+  (let ((start 0)
+        (pattern (concat "^\\([0-9]+\\): warning: "
+                         (regexp-quote indent-lint--mismatch) "$"))
+        diagnostics)
+    (while (string-match pattern output start)
+      (setq start (match-end 0))
+      (push (list :line (string-to-number (match-string 1 output))
+                  :severity 'warning :message indent-lint--mismatch)
+            diagnostics))
+    (nreverse diagnostics)))
+
 (defun indent-lint--label-output (name output)
   "Prefix each diagnostic in OUTPUT with the buffer or file NAME."
   (replace-regexp-in-string "^[0-9]+: warning: "
@@ -368,49 +394,95 @@ current buffer."
           (funcall resolve '(3 nil))))))))
 
 ;;;###autoload
+(defun indent-lint-diagnostics (&optional buffer)
+  "Check BUFFER asynchronously without displaying or creating a report buffer.
+BUFFER defaults to the current buffer and may be a buffer or its name.
+Return a promise for a plist with :status and :diagnostics.  Each diagnostic
+has a one-based :line, :severity (warning), and :message.  Status 0 means
+clean and 1 means mismatches; on failure, status 2 or 3 is accompanied by
+an :error string.  Line numbers refer to the snapshot taken at invocation."
+  (promise-new
+   (lambda (resolve _reject)
+     (condition-case err
+         (let ((source (get-buffer (or buffer (current-buffer)))))
+           (unless (buffer-live-p source)
+             (error "No such buffer: %s" buffer))
+           (indent-lint--start
+            source nil
+            (lambda (code output)
+              (funcall resolve
+                       (if (< code 2)
+                           (list :status code
+                                 :diagnostics (indent-lint--diagnostics output))
+                         (list :status code :diagnostics nil :error output))))))
+       (error
+        (funcall resolve (list :status 3 :diagnostics nil
+                               :error (error-message-string err))))))))
+
+;;;###autoload
 (defun indent-lint-file (filepath)
   "Return a promise to check the file at FILEPATH."
-  (if (not (file-readable-p filepath))
+  (if (not (and (file-readable-p filepath) (not (file-directory-p filepath))))
       (promise-reject (list 'fail-file-readable filepath))
     (indent-lint (find-file-noselect filepath))))
 
-(defun indent-lint--batch-check (file)
-  "Check FILE, print diagnostics and return an exit status."
+(defun indent-lint--batch-result (file)
+  "Check FILE and return a list of its status and output."
   (condition-case err
       (progn
         (unless (and (file-readable-p file) (not (file-directory-p file)))
           (error "File is not readable"))
-        (let* (result
-               (job
-                (indent-lint--start
-                 (find-file-noselect file 'nowarn) nil
-                 (lambda (code output) (setq result (list code output))))))
+        (let* ((visited (find-buffer-visiting file))
+               (buffer (or visited (find-file-noselect file 'nowarn)))
+               result job)
           (unwind-protect
               (with-timeout (indent-lint-batch-timeout
-                             (message "Indent Lint timed out checking %s" file)
-                             100)
+                             (list 100 "Timed out"))
+                (setq job (indent-lint--start
+                           buffer nil
+                           (lambda (code output) (setq result (list code output)))))
                 (while (not result)
                   (accept-process-output nil 0.05))
-                (pcase-let ((`(,code ,output) result))
-                  (if (< code 2)
-                      (princ (indent-lint--label-output file output))
-                    (message "Indent Lint could not check %s: %s" file output))
-                  code))
-            (indent-lint--cancel job))))
-    (error
-     (message "Indent Lint could not check %s: %s" file (error-message-string err))
-     3)))
+                result)
+            (indent-lint--cancel job)
+            (unless visited
+              (kill-buffer buffer)))))
+    (error (list 3 (error-message-string err)))))
+
+(defun indent-lint--batch-check (file &optional json)
+  "Check FILE, print diagnostics as JSON when requested and return a status."
+  (pcase-let ((`(,status ,output) (indent-lint--batch-result file)))
+    (cond
+     (json
+      (princ (json-encode
+              (append (list :file file :status status
+                            :diagnostics (vconcat
+                                          (when (< status 2)
+                                            (indent-lint--diagnostics output))))
+                      (when (> status 1) (list :error output)))))
+      (terpri))
+     ((< status 2)
+      (princ (indent-lint--label-output file output)))
+     ((= status 100)
+      (message "Indent Lint timed out checking %s" file))
+     (t
+      (message "Indent Lint could not check %s: %s" file output)))
+    status))
 
 ;;;###autoload
 (defun indent-lint-batch ()
   "Check files in `command-line-args-left' and exit Emacs.
-Exit with 0 for clean files, 1 for mismatches, 2 for a diff error,
-3 for an indentation error, or 100 for a timeout."
+A leading --json emits one JSON object per file instead of text.
+Use -- to end options.  Exit with 0 for clean files, 1 for mismatches,
+2 for a diff error, 3 for an indentation error, or 100 for a timeout."
   (unless noninteractive
     (user-error "Use indent-lint-batch only with --batch"))
-  (let ((status 0))
-    (dolist (file command-line-args-left)
-      (setq status (max status (indent-lint--batch-check file))))
+  (let* ((files command-line-args-left)
+         (json (when (equal (car files) "--json") (pop files)))
+         (status 0))
+    (when (equal (car files) "--") (pop files))
+    (dolist (file files)
+      (setq status (max status (indent-lint--batch-check file json))))
     (kill-emacs status)))
 
 (provide 'indent-lint)

@@ -75,8 +75,8 @@ lint: .cask
 		-l tests/lint.el $(ELS)
 
 test: build
-	cask exec $(EMACS) -Q --batch -L . -l buttercup \
-		-f buttercup-run-discover
+	cask exec $(EMACS) -Q --batch -L . -l tests/indent-lint-test.el \
+		-f ert-run-tests-batch-and-exit
 
 clean:
 	rm -rf $(ELS:%.el=%.elc) .cask

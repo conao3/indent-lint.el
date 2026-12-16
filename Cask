@@ -7,5 +7,4 @@
 
 (development
  (depends-on "flycheck")
- (depends-on "package-lint")
- (depends-on "buttercup"))
+ (depends-on "package-lint"))
