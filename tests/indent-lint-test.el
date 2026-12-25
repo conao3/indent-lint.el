@@ -118,6 +118,33 @@
         (when (file-exists-p marker)
           (delete-file marker))))))
 
+(ert-deftest indent-lint-test-reads-literal-indentation-from-each-definition-form ()
+  (dolist (definition
+           '("(put 'demo 'lisp-indent-function 1)"
+             "(put 'demo 'lisp-indent-function 'defun)"
+             "(function-put 'demo 'lisp-indent-function 1)"
+             "(defsubst demo (x y)\n  (declare (indent 1))\n  (ignore x y))"
+             "(cl-defsubst demo (x y)\n  (declare (indent 1))\n  (ignore x y))"
+             "(cl-defgeneric demo (x y)\n  (declare (indent 1)))"
+             "(with-no-warnings\n  (defmacro demo (x &rest body)\n    (declare (indent 1))\n    (ignore x body)))"))
+    (ert-info ((format "Checking %s" definition))
+      (with-temp-buffer
+        (emacs-lisp-mode)
+        (setq-local indent-tabs-mode nil)
+        (insert definition "\n(demo 1\n  (message \"body\"))\n")
+        (should (equal (indent-lint-test--diagnostics)
+                       '(:status 0 :diagnostics nil)))))))
+
+(ert-deftest indent-lint-test-ignores-computed-and-quoted-indentation-properties ()
+  (with-temp-buffer
+    (emacs-lisp-mode)
+    (setq-local indent-tabs-mode nil)
+    (insert "(put 'demo 'lisp-indent-function (kill-emacs 71))\n"
+            "'(put 'demo 'lisp-indent-function 1)\n"
+            "(demo 1\n      (message \"body\"))\n")
+    (should (equal (indent-lint-test--diagnostics)
+                   '(:status 0 :diagnostics nil)))))
+
 (ert-deftest indent-lint-test-loads-a-mode-library-whose-directory-was-added-to-load-path ()
   (let* ((directory (make-temp-file "indent-lint-mode-" t))
          (load-path (cons directory load-path)))

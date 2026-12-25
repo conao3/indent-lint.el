@@ -134,10 +134,18 @@ Use a readable lambda or a function available in the child."
 (defun indent-lint--read-lisp-indent (form)
   "Apply a literal indentation declaration from FORM, without evaluating it."
   (pcase form
-    (`(,(or 'progn 'eval-and-compile 'eval-when-compile) . ,body)
+    (`(,(or 'progn 'eval-and-compile 'eval-when-compile
+            'with-no-warnings)
+       . ,body)
      (when (proper-list-p body)
        (mapc #'indent-lint--read-lisp-indent body)))
-    (`(,(or 'defun 'defmacro 'cl-defun 'cl-defmacro) ,name ,_ . ,body)
+    (`(,(or 'put 'function-put) ',name 'lisp-indent-function ,value)
+     (let ((indent (pcase value (`',symbol symbol) (_ value))))
+       (when (and (symbolp name) (or (eq indent 'defun) (natnump indent)))
+         (put name 'lisp-indent-function indent))))
+    (`(,(or 'defun 'defmacro 'defsubst
+            'cl-defun 'cl-defmacro 'cl-defsubst 'cl-defgeneric)
+       ,name ,_ . ,body)
      (when (and (symbolp name) (proper-list-p body))
        (dolist (expression body)
          (pcase expression

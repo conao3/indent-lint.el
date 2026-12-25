@@ -42,7 +42,7 @@ Or with =use-package=:
 
 ** Interactive Use
 
-Run =M-x indent-lint= to check the current buffer. A report shows the lines Emacs would indent differently. For Emacs Lisp, the checker reads literal =(declare (indent N))= and =(declare (indent defun))= forms in definitions, including definitions inside =progn=, =eval-and-compile=, and =eval-when-compile=. It does not evaluate the definitions.
+Run =M-x indent-lint= to check the current buffer. A report shows the lines Emacs would indent differently. For Emacs Lisp, the checker reads literal =(declare (indent N))= and =(declare (indent defun))= forms in function and macro definitions, and literal =lisp-indent-function= values set with =put= or =function-put=. It also reads these forms inside =progn=, =eval-and-compile=, =eval-when-compile=, and =with-no-warnings=. It does not evaluate the buffer or load the libraries it requires. Use =indent-lint-before-indent-fn= to load indentation rules from other libraries.
 
 [[file:images/indent-lint.png]]
 
