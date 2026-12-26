@@ -1,0 +1,21 @@
+7ad6621a10c97e61eed0734942c69564502a610f
+
+Feature and customization group indent-lint
+  (indent-lint &optional buf)           interactive, promise of (status report-buffer)
+  (indent-lint-diagnostics &optional buffer)  promise of (:status N :diagnostics LIST [:error STRING])
+  (indent-lint-file filepath)           standalone check, rejects unreadable files
+  (indent-lint-batch)                   batch entry point, [--json] [--] FILE...
+  indent-lint-before-indent-fn          #'ignore, called with snapshot and editable copy
+  indent-lint-popup                     t
+  indent-lint-verbose                   t
+  indent-lint-debug                     nil
+  indent-lint-batch-timeout             10 seconds per file
+
+Diagnostics use :line (one-based), :severity (warning), :message (Indent mismatch).
+Batch JSON emits one object per argument in order with file, status, diagnostics
+and optional error. Exit is the maximum status, default 0. Status codes are
+0 clean, 1 mismatch, 2 diff failure, 3 worker/input failure, 100 batch timeout.
+
+Feature and customization group flycheck-indent
+  (flycheck-indent-setup)              interactive, registers indent-elisp
+  indent-elisp                          Flycheck checker for emacs-lisp-mode

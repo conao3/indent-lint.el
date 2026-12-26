@@ -1,0 +1,51 @@
+{
+  "base": "7ad6621a10c97e61eed0734942c69564502a610f",
+  "stage": 1,
+  "scope": [
+    "indent-lint.el",
+    "flycheck-indent.el",
+    "tests/indent-lint-test.el",
+    "tests/lint.el",
+    "tests/fixtures/valid.el",
+    "tests/fixtures/misaligned.el",
+    "Makefile",
+    "Cask",
+    "git-hooks/pre-commit"
+  ],
+  "findings": [
+    {
+      "id": 1,
+      "category": "bug",
+      "location": "indent-lint.el:362-371",
+      "title": "Missing buffer names signal before promise creation",
+      "evidence": "Calling (indent-lint \"no-such-test-buffer\") in fresh batch Emacs signals (wrong-type-argument stringp nil) at with-current-buffer. The startup error handler begins later. Check for a live source inside the promise and test the status 3 path."
+    },
+    {
+      "id": 2,
+      "category": "fixed_delay",
+      "location": "tests/indent-lint-test.el:280-292",
+      "title": "Stale-result test waits an extra 100 ms",
+      "evidence": "The worker sleeps for 0.1 s and runs to completion. The test already asserts a running check and edits the source before waiting. Verify with a completion barrier or controlled callback that removing the delay still detects a missing tick guard."
+    },
+    {
+      "id": 3,
+      "category": "duplication",
+      "location": "tests/indent-lint-test.el:35-59",
+      "title": "Two helpers repeat promise waiting",
+      "evidence": "Both helpers attach a callback, impose a 10-second deadline and pump process output until a result arrives. A shared await helper could preserve separate timeout messages and leave report cleanup in --check."
+    },
+    {
+      "id": 4,
+      "category": "duplication",
+      "location": "indent-lint.el:433-442",
+      "title": "File eligibility predicate appears twice",
+      "evidence": "The public file and private batch paths both require a readable non-directory. Share only the predicate if consolidating. Preserve promise rejection and batch status 3 separately."
+    }
+  ],
+  "no_findings": [
+    "unfailable tests",
+    "redundant wrappers",
+    "comments repeating code",
+    "dead legacy paths"
+  ]
+}

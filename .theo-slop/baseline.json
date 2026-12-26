@@ -1,0 +1,58 @@
+{
+  "base": "7ad6621a10c97e61eed0734942c69564502a610f",
+  "environment": "Codex Cloud Debian 13 amd64, Emacs 30.1 (emacs-nox), source ERT without Cask or byte compilation",
+  "dependencies": {
+    "flycheck": "246857406d3f1b95fe96b8822928599b0295acca",
+    "emacs-promise": "cec51feb5f957e8febe6325335cf57dc2db6be30"
+  },
+  "command": "emacs-nox -Q --batch -L . -l tests/indent-lint-test.el -f ert-run-tests-batch-and-exit",
+  "clock": "Python perf_counter, fresh process per run",
+  "runs": [
+    {
+      "seconds": 11.330378,
+      "exit": 0
+    },
+    {
+      "seconds": 10.352004,
+      "exit": 0
+    },
+    {
+      "seconds": 11.414362,
+      "exit": 0
+    },
+    {
+      "seconds": 9.956322,
+      "exit": 0
+    },
+    {
+      "seconds": 11.097337,
+      "exit": 0
+    },
+    {
+      "seconds": 10.469809,
+      "exit": 0
+    },
+    {
+      "seconds": 11.143994,
+      "exit": 0
+    },
+    {
+      "seconds": 9.365192,
+      "exit": 0
+    },
+    {
+      "seconds": 11.442971,
+      "exit": 0
+    },
+    {
+      "seconds": 10.079219,
+      "exit": 0
+    }
+  ],
+  "median_seconds": 10.783573,
+  "tests_per_run": 23,
+  "total_passed": 230,
+  "unexpected": 0,
+  "observed_flakes": [],
+  "load": "Some runs overlap the CLI benchmark. Wall times include startup."
+}
