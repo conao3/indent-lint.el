@@ -72,6 +72,30 @@
               flycheck-check-syntax-automatically nil)
   (flycheck-mode 1))
 
+(ert-deftest indent-lint-test-resolves-missing-and-killed-buffers-without-starting ()
+  (with-temp-buffer
+    (let* ((dead (generate-new-buffer "indent-lint-dead"))
+           (name (buffer-name dead))
+           (request (list (buffer-chars-modified-tick)))
+           (indent-lint-popup t)
+           started displayed)
+      (kill-buffer dead)
+      (setq indent-lint--latest-request request)
+      (cl-letf (((symbol-function 'indent-lint--start)
+                 (lambda (&rest _) (setq started t)))
+                ((symbol-function 'display-buffer)
+                 (lambda (&rest _) (setq displayed t))))
+        (dolist (source (list name dead))
+          (let (result)
+            (promise-then (indent-lint source) (lambda (value) (setq result value)))
+            (should-not started)
+            (with-timeout (1 (ert-fail "Unresolved buffer check"))
+              (while (not result)
+                (accept-process-output nil 0.01)))
+            (should (equal result '(3 nil)))
+            (should-not displayed)
+            (should (eq indent-lint--latest-request request))))))))
+
 (ert-deftest indent-lint-test-checks-a-narrowed-unsaved-snapshot-without-changing-it ()
   (with-temp-buffer
     (rename-buffer "語 %L ' example.el" t)
@@ -278,18 +302,22 @@
     (should (equal (indent-lint-test--wait-flycheck) '(2)))))
 
 (ert-deftest indent-lint-test-discards-the-result-when-the-buffer-changed-during-a-check ()
-  (with-temp-buffer
-    (emacs-lisp-mode)
-    (setq-local indent-tabs-mode nil
-                indent-lint-before-indent-fn '(lambda (&rest _) (sleep-for 0.1)))
-    (insert indent-lint-test--bad)
-    (indent-lint-test--enable-flycheck)
-    (flycheck-buffer)
-    (should (flycheck-running-p))
-    (erase-buffer)
-    (insert indent-lint-test--good)
-    (should (eq (indent-lint-test--wait-flycheck) nil))
-    (should (eq flycheck-last-status-change 'finished))))
+  (dolist (edit '(nil t))
+    (with-temp-buffer
+      (insert indent-lint-test--bad)
+      (let (complete deliveries)
+        (cl-letf (((symbol-function 'indent-lint--start)
+                   (lambda (_source _verbose callback) (setq complete callback))))
+          (flycheck-indent--start
+           'indent-elisp
+           (lambda (status errors)
+             (push (list status (mapcar #'flycheck-error-line errors)) deliveries))))
+        (should-not deliveries)
+        (when edit
+          (erase-buffer)
+          (insert indent-lint-test--good))
+        (funcall complete 1 "2: warning: Indent mismatch\n")
+        (should (equal deliveries (if edit '((finished nil)) '((finished (2))))))))))
 
 (ert-deftest indent-lint-test-stops-the-running-checker-and-removes-its-files-when-the-buffer-is-killed ()
   (let ((buffer (generate-new-buffer "indent-lint-cancel-test"))

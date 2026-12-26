@@ -357,10 +357,17 @@ Include changed lines if VERBOSE, and call CALLBACK with status and text."
 (defun indent-lint (&optional buf)
   "Check BUF asynchronously in a clean Emacs and display its diff.
 Return a promise for (STATUS OUTPUT-BUFFER).  BUF defaults to the
-current buffer."
+current buffer and may be a buffer or its name.  For a missing or
+killed buffer, the promise resolves to (3 nil)."
   (interactive)
-  (let* ((source (get-buffer (or buf (current-buffer))))
-         (name (buffer-name source))
+  (let ((source (get-buffer (or buf (current-buffer)))))
+    (if (buffer-live-p source)
+        (indent-lint--check-buffer source)
+      (promise-resolve '(3 nil)))))
+
+(defun indent-lint--check-buffer (source)
+  "Check live buffer SOURCE and return a promise for its status and report."
+  (let* ((name (buffer-name source))
          (tick (buffer-chars-modified-tick source))
          (request (list tick))
          (popup indent-lint-popup))
